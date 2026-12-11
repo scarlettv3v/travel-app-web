@@ -15,6 +15,7 @@ import DatePicker, { formatDate } from './DatePicker';
 import AvatarEditor from './AvatarEditor';
 import { decodeLook, encodeLook } from './Avatar';
 import { LOCATIONS, currencyForDestination } from './DefaultCurrency';
+import ExportTripSection from './ExportTripSection';
 
 const INK = '#263a48';
 
@@ -279,6 +280,7 @@ export default function ProfileScreen({ authToken, profile, uid, onSaved, home, 
             </View>
           )}
           {homeMsg ? <Text style={s.msg}>{homeMsg}</Text> : null}
+          <ExportTripSection authToken={authToken} profile={profile} />
         </View>
       )}
 
