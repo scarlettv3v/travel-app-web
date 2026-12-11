@@ -17,9 +17,14 @@ import { buildXlsx, colLetters } from './xlsxWriter';
 // currency (HKD by default). extraCurrency picks the second one. If it is the same as the trip
 // currency, or no exchange rate can be found, the file only has the trip currency.
 //
-// The Expenses sheet is LIVE: amounts, shares, types and the HKD columns are Excel formulas, and
-// the Balances and Summary sheets are formulas that read from it. Edit an amount, a rate, who paid
-// or who it was split between, and everything else updates.
+// The rate into the second currency is chosen PER EXPENSE, the same way the app does it:
+//   paid in the second currency   -> its exact amount (never converted)
+//   has its own rate in the app   -> that rate (the one typed when the item was added)
+//   anything else                 -> the Default rate on the Summary sheet (the live rate)
+//
+// The Expenses sheet is LIVE: amounts, shares, types and the second-currency columns are Excel
+// formulas, and the Balances and Summary sheets are formulas that read from it. Edit an amount,
+// a rate, who paid or who it was split between, and everything else updates.
 //
 // Sheets in the file: Summary, Itinerary, Bookings, Expenses, Balances, Spots, To-do
 // ---------------------------------------------------------------------------------------------
@@ -69,7 +74,7 @@ const TRANSPORT_LABEL = { flight: 'Flight', car: 'Car', train: 'Train / Bus', fe
 // Turns the trip data into sheets. `data` holds the raw database documents, except `expenses`,
 // which is already tidied up (see readExpenses below): every expense has amount, rateUsed (the
 // rate to the trip currency), amountBase = amount x rateUsed, and, when there is a second
-// currency, rateExtra and amountExtra.
+// currency, rateExtra, ownRate (true when the item has its own rate) and amountExtra.
 // `extra` is { code: 'HKD', rate: 4.8 } or null.
 // ---------------------------------------------------------------------------------------------
 export function buildTripSheets({ trip, exportedBy, exportedAt, data, extra = null, warnings = [] }) {
@@ -339,6 +344,8 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, extra = nu
   const personalTotal = sortedExpenses.filter(isPersonal).reduce((s, e) => s + e.amountBase, 0);
   const totalSpentX = extra ? sortedExpenses.reduce((s, e) => s + e.amountExtra, 0) : 0;
   const personalTotalX = extra ? sortedExpenses.filter(isPersonal).reduce((s, e) => s + e.amountExtra, 0) : 0;
+  const ownCount = extra ? sortedExpenses.filter(e => e.ownRate).length : 0;
+  const exactCount = extra ? sortedExpenses.filter(e => e.currency === xc).length : 0;
   const doneCount = todoList.filter(t => t.done).length;
 
   // ===== Summary (first sheet) =====
@@ -371,7 +378,14 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, extra = nu
           [L('  of which shared'), leftF(totalSpentX - personalTotalX, `SUMIFS(${col('M')},${col('D')},"Shared")`)],
           [L('  of which personal'), leftF(personalTotalX, `SUMIFS(${col('M')},${col('D')},"Personal")`)],
           [L(`Default rate (1 ${base} = ? ${xc})`), { v: extra.rate, s: 'leftInRate' }],
-          [L(''), { v: `Rate on the export date. It is used for the ${xc} columns in Expenses (except expenses paid in ${xc}). Change it here to update them all, or type another rate over one row in Expenses.`, s: 'hint' }],
+          [
+            L(''),
+            {
+              v: `Used for expenses with no rate of their own that were not paid in ${xc}. Change it here to update them all.`,
+              s: 'hint',
+            },
+          ],
+          [L(`How the ${xc} amounts are worked out`), { v: `${exactCount} paid in ${xc} (exact amount) · ${ownCount} with their own rate (blue in Expenses) · ${N - exactCount - ownCount} using the default rate`, s: 'text' }],
         ]
       : []),
     [],
@@ -380,13 +394,29 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, extra = nu
     [L('Editing'), { v: 'Blue cells in the Expenses sheet are inputs you can change. Everything else is calculated, and the Balances sheet updates by itself.', s: 'hint' }],
     ...warnings.map((w, i) => [L(i === 0 ? 'Notes' : ''), W(w)]),
   ];
-  const summary = { name: 'Summary', cols: [32, 60], rows: summaryRows };
+  const summary = { name: 'Summary', cols: [34, 60], rows: summaryRows };
   const rateRowNo = extra ? summaryRows.findIndex(r => r[0] && typeof r[0].v === 'string' && r[0].v.startsWith('Default rate')) + 1 : 0;
 
   // ===== Expenses: a live table. Blue cells are inputs, black cells are formulas =====
   const expenseRows = sortedExpenses.map((e, i) => {
     const r = i + 2;
     const people = e.split.length;
+
+    // The rate into the second currency, chosen per expense:
+    //   paid in the second currency -> the inverse of its rate to the trip currency (exact amount)
+    //   has its own rate            -> that rate as a BLUE typed number (not a formula)
+    //   otherwise                   -> the Default rate on the Summary sheet
+    let rateCell = null;
+    if (extra) {
+      if (e.currency === xc) {
+        rateCell = { v: e.rateExtra, s: 'rate', f: `IF(I${r}>0,1/I${r},0)` };
+      } else if (e.ownRate) {
+        rateCell = { v: e.rateExtra, s: 'inRate' };
+      } else {
+        rateCell = { v: e.rateExtra, s: 'rate', f: `Summary!$B$${rateRowNo}` };
+      }
+    }
+
     return [
       e.createdAt ? { v: serialFromDate(new Date(e.createdAt)), s: 'date' } : '',
       { v: e.what, s: 'bold' },
@@ -405,13 +435,7 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, extra = nu
       { v: people ? e.amountBase / people : 0, s: 'money', f: `IF(F${r}>0,J${r}/F${r},0)` }, // K: each share
       ...(extra
         ? [
-            {
-              v: e.rateExtra,
-              s: 'rate',
-              // paid in the second currency: its own exact amount (the inverse of the rate in column I)
-              // any other expense: the default rate on the Summary sheet (type over it for a manual rate)
-              f: e.currency === xc ? `IF(I${r}>0,1/I${r},0)` : `Summary!$B$${rateRowNo}`,
-            }, // L
+            rateCell, // L
             { v: e.amountExtra, s: 'money', f: `J${r}*L${r}` }, // M
             { v: people ? e.amountExtra / people : 0, s: 'money', f: `IF(F${r}>0,M${r}/F${r},0)` }, // N
           ]
@@ -581,7 +605,7 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, extra = nu
   if (extra) {
     balanceRows.push([
       {
-        v: `${xc} figures use each expense's own amount when it was paid in ${xc}, and the exchange rates in the Expenses sheet for the rest, so the two currencies can differ slightly in who owes what.`,
+        v: `${xc} figures use each expense's own amount when it was paid in ${xc}, its own rate when it has one, and the Default rate (Summary sheet) for the rest, so the two currencies can differ slightly in who owes what.`,
         s: 'hint',
       },
     ]);
@@ -620,6 +644,8 @@ const tidy = n => Number(Number(n).toPrecision(10));
 // Tidies the expenses and works out, for each one, the rate that turns its amount into the trip
 // currency (rateUsed). That is the rate saved with the expense, the one you typed or the live one
 // the app filled in, exactly as the Expenses page uses it.
+// Each expense also keeps its OWN rate into another currency (altCurrency / altRate), if one was
+// typed when it was added.
 // Expenses saved before the trip currency changed are converted the way the Expenses page does it
 // (live rate, or the last saved rate when offline), and the rate shown is the one that was used.
 async function readExpenses(docs, base, warnings) {
@@ -636,6 +662,8 @@ async function readExpenses(docs, base, warnings) {
       baseCurrency: sf(doc, 'baseCurrency') || LEGACY_BASE,
       payer: sf(doc, 'payer'),
       split: lf(doc, 'split'),
+      altCurrency: sf(doc, 'altCurrency').toUpperCase(),
+      altRate: nf(doc, 'altRate') ?? 0,
       addedByName: sf(doc, 'addedByName'),
       createdAt: doc.createTime || '',
       note: '',
@@ -705,20 +733,37 @@ export async function buildTripFile({ authToken, trip, exportedBy, extraCurrency
 
   const expenses = await readExpenses(expenseDocs, base, warnings);
 
-  // The second currency: one exchange rate from the trip currency. An expense that was paid in
-  // that currency keeps its own exact amount.
+  // The second currency. The rate for each expense is chosen the same way the app does it:
+  //   paid in that currency          -> its exact amount
+  //   its own rate for that currency -> that rate
+  //   anything else                  -> one live rate from the trip currency (the Default rate)
   let extra = null;
   const code = String(extraCurrency || '').toUpperCase();
   if (code && code !== base) {
     const { rate, cached } = await getRate(base, code);
-    if (rate) {
-      extra = { code, rate };
+    const hasOwn = e => e.altRate > 0 && e.altCurrency === code;
+    // without a live rate the second currency is only possible when every expense is covered
+    const covered = expenses.length > 0 && expenses.every(e => e.currency === code || hasOwn(e));
+
+    if (rate || covered) {
+      extra = { code, rate: rate || 0 };
       expenses.forEach(e => {
-        e.rateExtra = e.currency === code ? (e.rateUsed > 0 ? 1 / e.rateUsed : 0) : rate;
+        if (e.currency === code) {
+          e.rateExtra = e.rateUsed > 0 ? 1 / e.rateUsed : 0;
+          e.ownRate = false;
+        } else if (hasOwn(e)) {
+          e.rateExtra = e.altRate;
+          e.ownRate = true;
+        } else {
+          e.rateExtra = rate || 0;
+          e.ownRate = false;
+        }
         e.amountExtra = e.amountBase * e.rateExtra;
       });
-      if (cached) {
-        warnings.push(`The ${code} amounts use the last saved exchange rate, because no live rate was available.`);
+      if (!rate) {
+        warnings.push(`No live ${base} to ${code} rate was available. Every expense was paid in ${code} or has its own rate, so the ${code} amounts are still correct. The Default rate on the Summary sheet is empty.`);
+      } else if (cached) {
+        warnings.push(`The ${code} amounts that have no rate of their own use the last saved exchange rate, because no live rate was available.`);
       }
     } else {
       warnings.push(`The ${code} amounts were not added because no exchange rate for ${base} to ${code} was available. Export again when you are online.`);

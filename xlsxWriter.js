@@ -265,6 +265,7 @@ function cellXml(cell, ref) {
   if (isEmpty && !formula) return styleName ? `<c r="${ref}"${sAttr}/>` : '';
 
   if (formula) {
+    // a formula whose result is text
     if (typeof v === 'string') {
       return `<c r="${ref}"${sAttr} t="str"><f>${clean(formula)}</f><v>${clean(v)}</v></c>`;
     }

@@ -40,6 +40,10 @@ const toFields = item => ({
   payer: { stringValue: item.payer },
   split: { arrayValue: { values: item.split.map(name => ({ stringValue: name })) } },
   category: { stringValue: 'other' },
+  // this expense's own rate for showing it in another currency (for example 1 NZD = 4.8 HKD).
+  // altRate 0 = none typed, so the live rate is used.
+  altCurrency: { stringValue: item.altRate > 0 ? item.altCurrency || '' : '' },
+  altRate: { doubleValue: item.altRate > 0 ? item.altRate : 0 },
   addedByName: { stringValue: item.addedByName || '' },
   addedByCharacter: { stringValue: item.addedByCharacter || '' },
 });
@@ -71,7 +75,7 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
   const scrollRef = useRef(null);
   const online = useOnline();
   const trip = useTrip();
-  const base = trip.currency; // the trip's local currency; totals are worked out in this
+  const base = trip.currency; // the trip's local currency; the settle-up is worked out in this
 
   // Start from what was saved last time, so the screen is not empty when offline
   const [members, setMembers] = useState(() => store.get('cache-members', []));
@@ -91,9 +95,10 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
   const [payer, setPayer] = useState('');
   const [split, setSplit] = useState([]);
   const [personal, setPersonal] = useState(false); // only the payer shares it
+  const [altRateInput, setAltRateInput] = useState(''); // this expense's own rate, optional
 
   const [displayCurrency, setDisplayCurrency] = useState(defaultCurrency || base);
-  const [displayRate, setDisplayRate] = useState(1);
+  const [displayRate, setDisplayRate] = useState(1); // the live rate
   const [displayNote, setDisplayNote] = useState('');
 
   // filter for the list of expenses
@@ -161,6 +166,8 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
           category: f.category?.stringValue || 'other',
           payer: f.payer?.stringValue || '',
           split: (f.split?.arrayValue?.values || []).map(v => v.stringValue),
+          altCurrency: f.altCurrency?.stringValue || '',
+          altRate: Number(f.altRate?.doubleValue ?? f.altRate?.integerValue ?? 0),
           addedByName: f.addedByName?.stringValue || '',
           addedByCharacter: f.addedByCharacter?.stringValue || '',
         };
@@ -264,7 +271,7 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
     };
   }, [currency, showForm, editOrig, base]);
 
-  // Rate for showing the totals in another currency
+  // The LIVE rate for showing the totals in another currency
   useEffect(() => {
     if (displayCurrency === base) {
       setDisplayRate(1);
@@ -311,6 +318,8 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
       category: 'other',
       payer: p.payer,
       split: p.split,
+      altCurrency: p.altCurrency || '',
+      altRate: p.altRate || 0,
       addedByName: p.addedByName,
       addedByCharacter: p.addedByCharacter,
     }))
@@ -358,6 +367,7 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
     setPayer(profile.name);
     setSplit([]); // nobody ticked: choose who shares it (or tap 👥 Everyone)
     setPersonal(false);
+    setAltRateInput('');
     setShowForm(true);
     scrollTop();
   };
@@ -374,6 +384,10 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
     setPayer(expense.payer);
     setSplit(expense.split);
     setPersonal(isPersonal(expense));
+    // show the saved own rate when it is for the currency being viewed
+    setAltRateInput(
+      expense.altRate > 0 && expense.altCurrency === displayCurrency ? String(expense.altRate) : ''
+    );
     setShowForm(true);
     scrollTop();
   };
@@ -402,12 +416,23 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
       ? numericAmount * numericRate
       : 0;
 
+  // The currency this expense could also be shown in with its own rate: the one chosen in
+  // "Show amounts in". No box when that is the trip currency or the same as the expense's currency.
+  const altTarget = displayCurrency !== base && displayCurrency !== currency ? displayCurrency : '';
+  const altNumber = Number(String(altRateInput).replace(',', '.'));
+  const altValid = Number.isFinite(altNumber) && altNumber > 0;
+  const altPreview = altTarget && altValid ? numericAmount * numericRate * altNumber : 0;
+
   const needsSignal = () =>
     alert(
       "You're offline. New expenses are saved on this phone and sent later, but changing or deleting an expense that is already saved needs a connection."
     );
 
   const saveExpense = async () => {
+    if (altTarget && String(altRateInput).trim() !== '' && !altValid) {
+      alert(`The ${base} → ${altTarget} rate should be a number such as 4.8, or leave it empty to use the live rate.`);
+      return;
+    }
     if (
       !what.trim() ||
       !Number.isFinite(numericAmount) ||
@@ -432,6 +457,9 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
       baseCurrency: base,
       payer,
       split: effectiveSplit,
+      // empty box = no own rate (the live rate is used when viewing in that currency)
+      altCurrency: altTarget && altValid ? altTarget : '',
+      altRate: altTarget && altValid ? altNumber : 0,
     };
 
     // Editing one that is still waiting on this phone: just update it there
@@ -454,6 +482,8 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
         baseCurrency: { stringValue: base },
         payer: { stringValue: values.payer },
         split: { arrayValue: { values: values.split.map(name => ({ stringValue: name })) } },
+        altCurrency: { stringValue: values.altCurrency },
+        altRate: { doubleValue: values.altRate },
       };
 
       try {
@@ -525,15 +555,40 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
     }
   };
 
-  const factor = displayRate || 1;
-  const shownCurrency = displayRate ? displayCurrency : base;
-  const show = n => money(n * factor);
-  const cur = n => `${shownCurrency} ${show(n)}`;
+  // ---- showing the amounts in another currency (for example HKD) ----
+  // Each expense is shown like this:
+  //   paid in HKD                      -> exactly the HKD amount you typed (never converted)
+  //   has its OWN rate for HKD         -> trip-currency amount x that rate   (typed when you added it)
+  //   anything else                    -> trip-currency amount x the live rate
+  // So every item can have its own bank rate, and nothing is shared between items.
+  const viewing = displayCurrency !== base;
+  const factor = displayRate || 1; // the live rate
+  const ownRate = e => (viewing && e.altRate > 0 && e.altCurrency === displayCurrency ? e.altRate : 0);
+  const canView = viewing && (!!displayRate || allExpenses.every(e => e.currency === displayCurrency || ownRate(e) > 0));
+  const shownCurrency = canView ? displayCurrency : base;
+  const shownAmount = e =>
+    shownCurrency === base
+      ? e.amountBase
+      : e.currency === shownCurrency
+      ? e.amount
+      : e.amountBase * (ownRate(e) || factor);
+  const exactCount = shownCurrency === base ? 0 : allExpenses.filter(e => e.currency === shownCurrency).length;
+  const ownCount = shownCurrency === base ? 0 : allExpenses.filter(e => e.currency !== shownCurrency && ownRate(e) > 0).length;
+
+  // The same expenses with their amounts already in the viewing currency. All the totals, shares,
+  // balances and settle-up below are worked out from this list, so they add up in that currency.
+  const calc = allExpenses.map(e => ({ ...e, amountBase: shownAmount(e) }));
+
+  const show = n => money(n);
+  const cur = n => `${shownCurrency} ${money(n)}`;
+
+  // the small line next to "Show amounts in" is the live rate (used for items without their own)
+  const rateLine = displayNote;
 
   // ---- the sums (see expenseStats.js) ----
-  const stats = buildStats(allExpenses, members.map(m => m.name));
+  const stats = buildStats(calc, members.map(m => m.name));
   const transfers = buildTransfers(stats);
-  const totalSpent = allExpenses.reduce((sum, e) => sum + e.amountBase, 0);
+  const totalSpent = calc.reduce((sum, e) => sum + e.amountBase, 0);
   const characterOf = name => members.find(m => m.name === name)?.character;
   // the person who is furthest behind on paying their share
   const behind = stats.reduce((low, r) => (!low || r.balance < low.balance ? r : low), null);
@@ -548,19 +603,19 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
     balance: 0,
   };
   // my paid-for-others / paid-by-others breakdown (only used by the My spending card)
-  const flows = myFlows(allExpenses, profile.name);
+  const flows = myFlows(calc, profile.name);
   const flowLines = obj =>
     Object.entries(obj)
       .sort((a, b) => b[1] - a[1])
       .map(([name, amt]) => `${name} ${cur(amt)}`)
       .join(' · ');
-  const personalTotal = allExpenses.filter(isPersonal).reduce((s, e) => s + e.amountBase, 0);
+  const personalTotal = calc.filter(isPersonal).reduce((s, e) => s + e.amountBase, 0);
   const sharedTotal = totalSpent - personalTotal;
 
-  // the list
+  // the list (the cards use the original expenses; the total uses the viewing currency)
   const list =
     listFilter === 'personal' ? myPersonalExpenses(allExpenses, profile.name) : allExpenses;
-  const listTotal = list.reduce((s, e) => s + e.amountBase, 0);
+  const listTotal = list.reduce((s, e) => s + shownAmount(e), 0);
 
   const memberItems = members.map(m => [m.name, m.name]);
 
@@ -609,13 +664,14 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
           </View>
         </View>
 
-        {/* Currency for all the numbers on this page: thin, label and rate on one line */}
+        {/* Currency for all the numbers on this page: label and rate on one line, then the
+            currencies, then (for a currency other than the trip's) the rate you want to use */}
         <View style={[ui.card, { paddingVertical: 6 }]}>
           <View style={styles.curHead}>
             <Text style={styles.curLabel}>Show amounts in</Text>
-            {displayNote ? (
+            {rateLine ? (
               <Text style={styles.curNote} numberOfLines={1}>
-                {displayNote}
+                {rateLine}
               </Text>
             ) : null}
           </View>
@@ -636,6 +692,13 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
               </TouchableOpacity>
             ))}
           </View>
+
+          {viewing ? (
+            <Text style={styles.rateHint}>
+              Items with their own {base} → {displayCurrency} rate use it. The others use the live
+              rate. Add the rate when you add or edit an item.
+            </Text>
+          ) : null}
         </View>
 
         {/* My spending: just me. Tap the header to show or hide the details */}
@@ -747,6 +810,18 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
           {allExpenses.length > 0 ? (
             <Text style={ui.hint}>
               👥 Shared {cur(sharedTotal)} · Personal {cur(personalTotal)}
+            </Text>
+          ) : null}
+          {exactCount > 0 ? (
+            <Text style={ui.hint}>
+              {exactCount} expense{exactCount === 1 ? '' : 's'} paid in {shownCurrency} show
+              {exactCount === 1 ? 's' : ''} the exact {shownCurrency} amount (not converted).
+            </Text>
+          ) : null}
+          {ownCount > 0 ? (
+            <Text style={ui.hint}>
+              {ownCount} expense{ownCount === 1 ? ' uses' : 's use'} {ownCount === 1 ? 'its' : 'their'} own
+              {' '}{base} → {shownCurrency} rate.
             </Text>
           ) : null}
 
@@ -896,6 +971,14 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
                   </Text>
                 ) : null}
 
+                {/* in the viewing currency, when it is another one */}
+                {viewing && canView && expense.currency !== displayCurrency ? (
+                  <Text style={ui.sub}>
+                    ≈ {displayCurrency} {money(shownAmount(expense))}
+                    {ownRate(expense) > 0 ? ` (rate ${Number(ownRate(expense).toPrecision(5))})` : ' (live rate)'}
+                  </Text>
+                ) : null}
+
                 <Text style={ui.sub}>
                   {personalOne
                     ? `Paid by ${expense.payer} · only ${expense.payer}`
@@ -987,6 +1070,32 @@ export default function ExpensesScreen({ authToken, profile, defaultCurrency }) 
                   ) : null}
                 </View>
               )}
+
+              {altTarget ? (
+                <View>
+                  <Text style={ui.label}>Rate to {altTarget} (optional)</Text>
+                  <View style={[ui.row, { marginTop: 0 }]}>
+                    <Text style={[ui.sub, { marginTop: 0, marginRight: 8 }]}>1 {base} =</Text>
+                    <TextInput
+                      style={[ui.field, { width: 110 }]}
+                      value={altRateInput}
+                      onChangeText={setAltRateInput}
+                      keyboardType="decimal-pad"
+                      placeholder={displayRate ? `live ${Number(displayRate.toPrecision(4))}` : 'live'}
+                      placeholderTextColor="#8a9ca6"
+                    />
+                    <Text style={[ui.sub, { marginTop: 0, marginLeft: 8 }]}>{altTarget}</Text>
+                  </View>
+                  <Text style={ui.hint}>
+                    Type your bank rate for this item. Leave it empty to use the live rate.
+                  </Text>
+                  {altPreview > 0 ? (
+                    <Text style={[ui.hint, { color: P.ink, fontWeight: '800' }]}>
+                      ≈ {altTarget} {money(altPreview)}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
 
               <Text style={ui.label}>Paid by</Text>
               <Pills
@@ -1086,6 +1195,9 @@ const styles = StyleSheet.create({
   },
   curPillOn: { backgroundColor: P.gold },
   curPillText: { color: P.ink, fontWeight: '800', fontSize: 11 },
+
+  // a small note under the currency buttons
+  rateHint: { color: P.kicker, fontSize: 10.5, marginTop: 4 },
 
   metric: {
     backgroundColor: P.panel,

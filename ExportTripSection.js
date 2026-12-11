@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
 import { Text, View, StyleSheet, TouchableOpacity, Platform } from 'react-native';
 import { useTrip } from './trip';
-import { exportTripToExcel } from './tripExport';
+import { exportTripToExcel, DEFAULT_EXTRA_CURRENCY } from './tripExport';
 
 // A "Trip record" block with one button that saves the whole trip to an Excel file.
 // Put it inside the Trip settings card on the Profile page:
 //     <ExportTripSection authToken={authToken} profile={profile} />
+//
+// Money in the file is shown in the trip's local currency AND a second currency.
+// The second currency is HKD. To change it, pass extraCurrency="TWD" (any currency code),
+// or change DEFAULT_EXTRA_CURRENCY at the top of tripExport.js.
 
 const C = {
   ink: '#263a48',
@@ -17,11 +21,14 @@ const C = {
   error: '#973c39',
 };
 
-export default function ExportTripSection({ authToken, profile }) {
+export default function ExportTripSection({ authToken, profile, extraCurrency = DEFAULT_EXTRA_CURRENCY }) {
   const trip = useTrip();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [failed, setFailed] = useState(false);
+
+  const second = String(extraCurrency || '').toUpperCase();
+  const both = second && second !== trip.currency ? `${trip.currency} and ${second}` : trip.currency;
 
   const run = async () => {
     setBusy(true);
@@ -39,10 +46,11 @@ export default function ExportTripSection({ authToken, profile }) {
           currency: trip.currency,
         },
         exportedBy: profile.name,
+        extraCurrency,
       });
       const c = result.counts;
       setMessage(
-        `Saved ${result.filename}\n${c.itinerary} itinerary items · ${c.bookings} bookings · ${c.expenses} expenses · ${c.spots} spots · ${c.todos} to-dos`
+        `Saved ${result.filename}\n${c.itinerary} itinerary items · ${c.bookings} bookings · ${c.expenses} expenses · ${c.spots} spots · ${c.todos} to-dos\nAmounts in ${result.currencies.join(' and ')}`
       );
     } catch (error) {
       setFailed(true);
@@ -60,7 +68,7 @@ export default function ExportTripSection({ authToken, profile }) {
       <Text style={s.label}>📊 Trip record</Text>
       <Text style={s.sub}>
         Saves the itinerary, bookings, expenses, spots and to-dos as one Excel file to keep after the
-        trip.
+        trip. Amounts are shown in {both}.
       </Text>
 
       <TouchableOpacity style={[s.button, busy && { opacity: 0.5 }]} onPress={run} disabled={busy}>
