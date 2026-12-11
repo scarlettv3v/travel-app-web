@@ -3,18 +3,28 @@ import { firestoreFetch, FIRESTORE_BASE } from './firestore';
 import { getRate } from './offline';
 import { getCategory } from './categories';
 import { BASE_CURRENCY as LEGACY_BASE } from './expenseOptions';
-import { isPersonal, buildStats, buildTransfers } from './expenseStats';
-import { buildXlsx } from './xlsxWriter';
+import { isPersonal, buildStats } from './expenseStats';
+import { buildXlsx, colLetters } from './xlsxWriter';
 
 // ---------------------------------------------------------------------------------------------
 // Trip record: exports the whole trip to one Excel file.
 //
-//   exportTripToExcel({ authToken, trip, exportedBy })   -> reads everything, builds, downloads
-//   buildTripFile({ authToken, trip, exportedBy })       -> same, but returns the file instead
-//   buildTripSheets({ ... })                             -> pure: turns the data into sheets
+//   exportTripToExcel({ authToken, trip, exportedBy, extraCurrency })
+//   buildTripFile({ ... })     same, but returns the file instead of downloading it
+//   buildTripSheets({ ... })   pure: turns the data into sheets
+//
+// Money is shown in TWO currencies: the trip's local currency (for example NZD) and a second
+// currency (HKD by default). extraCurrency picks the second one. If it is the same as the trip
+// currency, or no exchange rate can be found, the file only has the trip currency.
+//
+// The Expenses sheet is LIVE: amounts, shares, types and the HKD columns are Excel formulas, and
+// the Balances and Summary sheets are formulas that read from it. Edit an amount, a rate, who paid
+// or who it was split between, and everything else updates.
 //
 // Sheets in the file: Summary, Itinerary, Bookings, Expenses, Balances, Spots, To-do
 // ---------------------------------------------------------------------------------------------
+
+export const DEFAULT_EXTRA_CURRENCY = 'HKD';
 
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const DAY_MS = 86400000;
@@ -57,11 +67,15 @@ const TRANSPORT_LABEL = { flight: 'Flight', car: 'Car', train: 'Train / Bus', fe
 
 // ---------------------------------------------------------------------------------------------
 // Turns the trip data into sheets. `data` holds the raw database documents, except `expenses`,
-// which is already tidied up (see readExpenses below).
+// which is already tidied up (see readExpenses below): every expense has amount, rateUsed (the
+// rate to the trip currency), amountBase = amount x rateUsed, and, when there is a second
+// currency, rateExtra and amountExtra.
+// `extra` is { code: 'HKD', rate: 4.8 } or null.
 // ---------------------------------------------------------------------------------------------
-export function buildTripSheets({ trip, exportedBy, exportedAt, data, warnings = [] }) {
+export function buildTripSheets({ trip, exportedBy, exportedAt, data, extra = null, warnings = [] }) {
   const { transport, stays, plans, spots, expenses, todos, profiles } = data;
   const base = trip.currency;
+  const xc = extra ? extra.code : '';
 
   const dayNo = iso => {
     const s = serial(iso);
@@ -248,98 +262,6 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, warnings =
     ],
   };
 
-  // ===== Expenses =====
-  const sortedExpenses = [...expenses].sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
-  const expenseRows = sortedExpenses.map(e => {
-    const personal = isPersonal(e);
-    return [
-      e.createdAt ? { v: serialFromDate(new Date(e.createdAt)), s: 'date' } : '',
-      { v: e.what, s: 'bold' },
-      e.payer,
-      personal ? 'Personal' : 'Shared',
-      W(e.split.join(', ')),
-      e.split.length ? { v: e.split.length, s: 'int' } : '',
-      M(e.amount),
-      { v: e.currency, s: 'center' },
-      { v: e.rate, s: 'center' },
-      M(e.amountBase),
-      e.split.length ? M(e.amountBase / e.split.length) : '',
-      e.addedByName,
-      W(e.note),
-    ];
-  });
-  const totalSpent = expenses.reduce((s, e) => s + e.amountBase, 0);
-  const lastExpenseRow = expenseRows.length + 1;
-  const totalRow = [
-    { v: 'Total', s: 'totalLabel' },
-    ...Array.from({ length: 8 }, () => ({ v: '', s: 'totalLabel' })),
-    { v: round2(totalSpent), s: 'totalMoney', f: `SUM(J2:J${Math.max(2, lastExpenseRow)})` },
-    { v: '', s: 'totalLabel' },
-    { v: '', s: 'totalLabel' },
-    { v: '', s: 'totalLabel' },
-  ];
-  const expensesSheet = {
-    name: 'Expenses',
-    cols: [17, 30, 12, 10, 26, 8, 12, 10, 9, 16, 17, 12, 30],
-    rowHeights: { 0: 30 },
-    freezeRows: 1,
-    filter: { rows: expenseRows.length },
-    rows: [
-      H(['Added on', 'Description', 'Paid by', 'Type', 'Split between', 'People', 'Amount', 'Currency', 'Rate', `Amount (${base})`, `Each share (${base})`, 'Added by', 'Note']),
-      ...expenseRows,
-      ...(expenseRows.length ? [totalRow] : []),
-    ],
-  };
-
-  // ===== Balances: who paid and spent what, and who owes who =====
-  const stats = buildStats(
-    expenses.map(e => ({ payer: e.payer, split: e.split, amountBase: e.amountBase })),
-    memberNames
-  );
-  const transfers = buildTransfers(stats);
-  const personalTotal = expenses.filter(isPersonal).reduce((s, e) => s + e.amountBase, 0);
-  const sharedTotal = totalSpent - personalTotal;
-
-  const statRows = stats.map(r => [
-    { v: r.name, s: 'bold' },
-    M(r.paid),
-    M(r.personal),
-    M(r.shared),
-    M(r.share),
-    M(r.balance),
-    Math.abs(r.balance) < 0.005 ? 'Even' : r.balance > 0 ? 'Is owed' : 'Owes',
-  ]);
-  const first = 4; // first data row of the people table (1-based)
-  const last = first + statRows.length - 1;
-  const sumCol = col => ({
-    v: round2(stats.reduce((s, r) => s + (col === 'B' ? r.paid : col === 'C' ? r.personal : col === 'D' ? r.shared : col === 'E' ? r.share : r.balance), 0)),
-    s: 'totalMoney',
-    f: `SUM(${col}${first}:${col}${Math.max(first, last)})`,
-  });
-  const balanceRows = [
-    [{ v: 'Who paid and spent what', s: 'title' }],
-    [{ v: `Amounts in ${base}.`, s: 'text' }],
-    H(['Person', 'Paid', 'Personal spending', 'Share of shared costs', 'Total spent on them', 'Balance', 'Status']),
-    ...statRows,
-    ...(statRows.length
-      ? [[{ v: 'Total', s: 'totalLabel' }, sumCol('B'), sumCol('C'), sumCol('D'), sumCol('E'), sumCol('F'), { v: '', s: 'totalLabel' }]]
-      : []),
-    [],
-    [{ v: 'Balance = what they paid minus what was spent on them. Plus: others owe them. Minus: they owe others.', s: 'text' }],
-    [],
-    [{ v: 'Who owes who (simplest way to settle up)', s: 'title' }],
-    H(['From', 'To', `Amount (${base})`]),
-    ...(transfers.length
-      ? transfers.map(t => [{ v: t.from, s: 'bold' }, { v: t.to, s: 'bold' }, M(t.amount)])
-      : [[expenses.length ? 'Everyone is settled up.' : 'No expenses recorded.']]),
-  ];
-  const balances = {
-    name: 'Balances',
-    cols: [22, 14, 18, 20, 20, 14, 12],
-    rowHeights: { 2: 30, [balanceRows.length - (transfers.length || 1) - 1]: 30 },
-    rows: balanceRows,
-  };
-
   // ===== Spots =====
   const spotRows = [...spots]
     .sort(
@@ -404,9 +326,25 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, warnings =
     ],
   };
 
+  // ===== Where things sit on the Expenses sheet (the Summary and Balances formulas point here) =====
+  // Row 1 = headers, rows 2..N+1 = expenses, row N+2 = a BLANK row, row N+3 = totals.
+  // The formulas read rows 2..N+2, so a row inserted above the blank row is picked up automatically.
+  const sortedExpenses = [...expenses].sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+  const N = sortedExpenses.length;
+  const R = N + 2; // last row the formulas read (the blank row)
+  const totalRowNo = N + 3;
+  const col = c => `Expenses!$${c}$2:$${c}$${R}`; // a whole column of the expense table
+
+  const totalSpent = sortedExpenses.reduce((s, e) => s + e.amountBase, 0);
+  const personalTotal = sortedExpenses.filter(isPersonal).reduce((s, e) => s + e.amountBase, 0);
+  const totalSpentX = extra ? sortedExpenses.reduce((s, e) => s + e.amountExtra, 0) : 0;
+  const personalTotalX = extra ? sortedExpenses.filter(isPersonal).reduce((s, e) => s + e.amountExtra, 0) : 0;
+  const doneCount = todoList.filter(t => t.done).length;
+
   // ===== Summary (first sheet) =====
   const L = text => ({ v: text, s: 'label' });
-  const doneCount = todoList.filter(t => t.done).length;
+  const left = n => ({ v: round2(n), s: 'leftMoney' });
+  const leftF = (n, f) => ({ v: round2(n), s: 'leftMoney', f });
   const summaryRows = [
     [{ v: trip.name || 'Trip', s: 'title' }],
     [],
@@ -420,18 +358,240 @@ export function buildTripSheets({ trip, exportedBy, exportedAt, data, warnings =
     [L('Itinerary items'), { v: events.length, s: 'leftInt' }],
     [L('Bookings'), { v: bookingRows.length, s: 'leftInt' }],
     [L('Saved spots'), { v: spotRows.length, s: 'leftInt' }],
-    [L('Expenses'), { v: expenseRows.length, s: 'leftInt' }],
+    [L('Expenses'), { v: N, s: 'leftInt', f: `COUNT(${col('G')})` }],
     [L('To-do items'), `${doneCount} done of ${todoList.length}`],
     [],
-    [L(`Total spent (${base})`), { v: round2(totalSpent), s: 'leftMoney' }],
-    [L('  of which shared'), { v: round2(sharedTotal), s: 'leftMoney' }],
-    [L('  of which personal'), { v: round2(personalTotal), s: 'leftMoney' }],
+    [L(`Total spent (${base})`), leftF(totalSpent, `Expenses!$J$${totalRowNo}`)],
+    [L('  of which shared'), leftF(totalSpent - personalTotal, `SUMIFS(${col('J')},${col('D')},"Shared")`)],
+    [L('  of which personal'), leftF(personalTotal, `SUMIFS(${col('J')},${col('D')},"Personal")`)],
+    ...(extra
+      ? [
+          [],
+          [L(`Total spent (${xc})`), leftF(totalSpentX, `Expenses!$M$${totalRowNo}`)],
+          [L('  of which shared'), leftF(totalSpentX - personalTotalX, `SUMIFS(${col('M')},${col('D')},"Shared")`)],
+          [L('  of which personal'), leftF(personalTotalX, `SUMIFS(${col('M')},${col('D')},"Personal")`)],
+          [L(`Default rate (1 ${base} = ? ${xc})`), { v: extra.rate, s: 'leftInRate' }],
+          [L(''), { v: `Rate on the export date. It is used for the ${xc} columns in Expenses (except expenses paid in ${xc}). Change it here to update them all, or type another rate over one row in Expenses.`, s: 'hint' }],
+        ]
+      : []),
     [],
     [L('Exported on'), stamp(exportedAt)],
     [L('Exported by'), exportedBy || ''],
+    [L('Editing'), { v: 'Blue cells in the Expenses sheet are inputs you can change. Everything else is calculated, and the Balances sheet updates by itself.', s: 'hint' }],
     ...warnings.map((w, i) => [L(i === 0 ? 'Notes' : ''), W(w)]),
   ];
-  const summary = { name: 'Summary', cols: [24, 60], rows: summaryRows };
+  const summary = { name: 'Summary', cols: [32, 60], rows: summaryRows };
+  const rateRowNo = extra ? summaryRows.findIndex(r => r[0] && typeof r[0].v === 'string' && r[0].v.startsWith('Default rate')) + 1 : 0;
+
+  // ===== Expenses: a live table. Blue cells are inputs, black cells are formulas =====
+  const expenseRows = sortedExpenses.map((e, i) => {
+    const r = i + 2;
+    const people = e.split.length;
+    return [
+      e.createdAt ? { v: serialFromDate(new Date(e.createdAt)), s: 'date' } : '',
+      { v: e.what, s: 'bold' },
+      { v: e.payer, s: 'inText' }, // C: paid by
+      {
+        v: isPersonal(e) ? 'Personal' : 'Shared',
+        s: 'text',
+        f: `IF(F${r}=1,IF(TRIM(E${r})=TRIM(C${r}),"Personal","Shared"),"Shared")`,
+      }, // D: type
+      { v: e.split.join(', '), s: 'inWrap' }, // E: split between
+      { v: people, s: 'int', f: `IF(TRIM(E${r})="",0,LEN(E${r})-LEN(SUBSTITUTE(E${r},",",""))+1)` }, // F: people
+      { v: e.amount, s: 'inMoney' }, // G: amount
+      { v: e.currency, s: 'center' }, // H: currency
+      { v: e.rateUsed, s: 'inRate' }, // I: rate to the trip currency
+      { v: e.amountBase, s: 'money', f: `G${r}*I${r}` }, // J: amount in the trip currency
+      { v: people ? e.amountBase / people : 0, s: 'money', f: `IF(F${r}>0,J${r}/F${r},0)` }, // K: each share
+      ...(extra
+        ? [
+            {
+              v: e.rateExtra,
+              s: 'rate',
+              // paid in the second currency: its own exact amount (the inverse of the rate in column I)
+              // any other expense: the default rate on the Summary sheet (type over it for a manual rate)
+              f: e.currency === xc ? `IF(I${r}>0,1/I${r},0)` : `Summary!$B$${rateRowNo}`,
+            }, // L
+            { v: e.amountExtra, s: 'money', f: `J${r}*L${r}` }, // M
+            { v: people ? e.amountExtra / people : 0, s: 'money', f: `IF(F${r}>0,M${r}/F${r},0)` }, // N
+          ]
+        : []),
+      e.addedByName,
+      W(e.note),
+    ];
+  });
+  const blank = { v: '', s: 'totalLabel' };
+  const hintRow = [
+    '',
+    { v: '↑ Add new expenses above this blank row (insert a row, then copy the formulas from the row above)', s: 'hint' },
+  ];
+  const totalRow = [
+    { v: 'Total', s: 'totalLabel' },
+    ...Array.from({ length: 8 }, () => blank), // B to I
+    { v: round2(totalSpent), s: 'totalMoney', f: `SUM(J2:J${R})` }, // J
+    blank, // K
+    ...(extra ? [blank, { v: round2(totalSpentX), s: 'totalMoney', f: `SUM(M2:M${R})` }, blank] : []), // L, M, N
+    blank,
+    blank,
+  ];
+  const expensesSheet = {
+    name: 'Expenses',
+    cols: [17, 30, 12, 10, 26, 8, 12, 10, 12, 17, 17, ...(extra ? [15, 17, 17] : []), 12, 32],
+    rowHeights: { 0: 30 },
+    freezeRows: 1,
+    filter: { rows: N },
+    rows: [
+      H([
+        'Added on', 'Description', 'Paid by', 'Type', 'Split between', 'People', 'Amount', 'Currency',
+        `Rate (to ${base})`, `Amount (${base})`, `Each share (${base})`,
+        ...(extra ? [`Rate (${base} → ${xc})`, `Amount (${xc})`, `Each share (${xc})`] : []),
+        'Added by', 'Note',
+      ]),
+      ...expenseRows,
+      hintRow,
+      totalRow,
+    ],
+  };
+
+  // ===== Balances: live formulas that read the Expenses sheet =====
+  // The people are listed as at the export. Their numbers are formulas, so editing the Expenses
+  // sheet changes them.
+  const people = buildStats(
+    sortedExpenses.map(e => ({ payer: e.payer, split: e.split, amountBase: e.amountBase })),
+    memberNames
+  ).map(r => r.name);
+
+  const tables = [
+    { code: base, amt: 'J', share: 'K', key: 'amountBase' },
+    ...(extra ? [{ code: xc, amt: 'M', share: 'N', key: 'amountExtra' }] : []),
+  ];
+
+  const balanceRows = [];
+  const headerRows = [];
+  const placed = []; // where each currency's table sits, for the grids further down
+
+  tables.forEach(c => {
+    const stats = buildStats(
+      sortedExpenses.map(e => ({ payer: e.payer, split: e.split, amountBase: e[c.key] })),
+      people
+    );
+    balanceRows.push([{ v: `Who paid and spent what (${c.code})`, s: 'title' }]);
+    balanceRows.push([{ v: `Amounts in ${c.code}. Calculated from the Expenses sheet, so they change when you edit it.`, s: 'text' }]);
+    headerRows.push(balanceRows.length);
+    balanceRows.push(
+      H(['Person', 'Paid', 'Personal spending', 'Share of shared costs', 'Total spent on them', 'Balance', 'Status', 'Owes', 'Owes (running total)', 'Is owed', 'Is owed (running total)'])
+    );
+    const first = balanceRows.length + 1; // sheet row number of the first person
+    let cumOwes = 0;
+    let cumOwed = 0;
+    const work = [];
+    stats.forEach((p, i) => {
+      const r = first + i;
+      const owes = p.balance < -0.005 ? -p.balance : 0;
+      const owed = p.balance > 0.005 ? p.balance : 0;
+      cumOwes += owes;
+      cumOwed += owed;
+      work.push({ row: r, owes, cumOwes, owed, cumOwed });
+      balanceRows.push([
+        { v: p.name, s: 'bold' },
+        { v: round2(p.paid), s: 'money', f: `SUMIFS(${col(c.amt)},${col('C')},$A${r})` },
+        { v: round2(p.personal), s: 'money', f: `SUMIFS(${col(c.amt)},${col('C')},$A${r},${col('D')},"Personal")` },
+        {
+          v: round2(p.shared),
+          s: 'money',
+          f: `SUMPRODUCT((${col('D')}="Shared")*ISNUMBER(FIND(","&$A${r}&",",","&SUBSTITUTE(${col('E')},", ",",")&","))*${col(c.share)})`,
+        },
+        { v: round2(p.share), s: 'money', f: `C${r}+D${r}` },
+        { v: round2(p.balance), s: 'money', f: `B${r}-E${r}` },
+        {
+          v: Math.abs(p.balance) < 0.005 ? 'Even' : p.balance > 0 ? 'Is owed' : 'Owes',
+          s: 'text',
+          f: `IF(ABS(F${r})<0.005,"Even",IF(F${r}>0,"Is owed","Owes"))`,
+        },
+        { v: round2(owes), s: 'money', f: `IF(F${r}<-0.005,-F${r},0)` },
+        { v: round2(cumOwes), s: 'money', f: `SUM(H$${first}:H${r})` },
+        { v: round2(owed), s: 'money', f: `IF(F${r}>0.005,F${r},0)` },
+        { v: round2(cumOwed), s: 'money', f: `SUM(J$${first}:J${r})` },
+      ]);
+    });
+    const last = first + stats.length - 1;
+    if (stats.length) {
+      const total = (letter, pick) => ({
+        v: round2(stats.reduce((s, p) => s + pick(p), 0)),
+        s: 'totalMoney',
+        f: `SUM(${letter}${first}:${letter}${last})`,
+      });
+      balanceRows.push([
+        { v: 'Total', s: 'totalLabel' },
+        total('B', p => p.paid),
+        total('C', p => p.personal),
+        total('D', p => p.shared),
+        total('E', p => p.share),
+        total('F', p => p.balance),
+        blank,
+        { v: round2(cumOwes), s: 'totalMoney', f: `SUM(H${first}:H${last})` },
+        blank,
+        { v: round2(cumOwed), s: 'totalMoney', f: `SUM(J${first}:J${last})` },
+        blank,
+      ]);
+    }
+    placed.push({ ...c, stats, work, first });
+    balanceRows.push([]);
+  });
+
+  balanceRows.push([{ v: 'Balance = what they paid minus what was spent on them. Plus: others owe them. Minus: they owe others.', s: 'hint' }]);
+  balanceRows.push([{ v: 'Columns H to K are workings for the "Who pays whom" grids below. People are listed as at the export.', s: 'hint' }]);
+  balanceRows.push([]);
+
+  // "Who pays whom": a grid. The person in the row pays the person in the column. Each amount is
+  // worked out from the running totals in columns I and K (they are placed one after another, so
+  // the first people who owe pay the first people who are owed), and it updates with the sheet.
+  placed.forEach(t => {
+    if (!t.stats.length) return;
+    balanceRows.push([{ v: `Who pays whom (${t.code}, simplest way to settle up)`, s: 'title' }]);
+    balanceRows.push([{ v: 'Read across: the person in the row pays the person in the column.', s: 'hint' }]);
+    headerRows.push(balanceRows.length);
+    balanceRows.push([
+      { v: 'Pays ↓   receives →', s: 'header' },
+      ...t.work.map((w, j) => ({ v: t.stats[j].name, s: 'header', f: `$A${w.row}` })),
+      { v: 'Total to pay', s: 'header' },
+    ]);
+    const gridFirst = balanceRows.length + 1;
+    t.work.forEach((wi, i) => {
+      const cells = t.work.map(wj => {
+        const value = round2(
+          Math.max(0, Math.min(wi.cumOwes, wj.cumOwed) - Math.max(wi.cumOwes - wi.owes, wj.cumOwed - wj.owed))
+        );
+        return {
+          v: value,
+          s: 'matrix',
+          f: `ROUND(MAX(0,MIN($I${wi.row},$K${wj.row})-MAX($I${wi.row}-$H${wi.row},$K${wj.row}-$J${wj.row})),2)`,
+        };
+      });
+      const rowNo = gridFirst + i;
+      balanceRows.push([
+        { v: t.stats[i].name, s: 'bold', f: `$A${wi.row}` },
+        ...cells,
+        { v: round2(cells.reduce((s, c) => s + c.v, 0)), s: 'money', f: `SUM(B${rowNo}:${colLetters(t.work.length)}${rowNo})` },
+      ]);
+    });
+    balanceRows.push([]);
+  });
+
+  if (extra) {
+    balanceRows.push([
+      {
+        v: `${xc} figures use each expense's own amount when it was paid in ${xc}, and the exchange rates in the Expenses sheet for the rest, so the two currencies can differ slightly in who owes what.`,
+        s: 'hint',
+      },
+    ]);
+  }
+  const balances = {
+    name: 'Balances',
+    cols: [22, 14, 18, 20, 20, 14, 12, 12, 18, 12, 20],
+    rowHeights: Object.fromEntries(headerRows.map(r => [r, 30])),
+    rows: balanceRows,
+  };
 
   return [summary, itinerary, bookings, expensesSheet, balances, spotsSheet, todoSheet];
 }
@@ -455,18 +615,24 @@ async function listAll(collection, authToken) {
   return docs;
 }
 
-// Expenses saved before the trip currency changed are converted, the same way the Expenses page
-// does it (live rate, or the last saved rate when offline).
+const tidy = n => Number(Number(n).toPrecision(10));
+
+// Tidies the expenses and works out, for each one, the rate that turns its amount into the trip
+// currency (rateUsed). That is the rate saved with the expense, the one you typed or the live one
+// the app filled in, exactly as the Expenses page uses it.
+// Expenses saved before the trip currency changed are converted the way the Expenses page does it
+// (live rate, or the last saved rate when offline), and the rate shown is the one that was used.
 async function readExpenses(docs, base, warnings) {
   const list = docs.map(doc => {
     const amount = nf(doc, 'amount') ?? 0;
-    const rate = nf(doc, 'rate') ?? 1;
+    const storedBase = nf(doc, 'amountBase');
+    const rawRate = nf(doc, 'rate');
+    const rate = rawRate ?? (amount > 0 && storedBase !== null ? storedBase / amount : 1);
     return {
       what: sf(doc, 'what'),
       amount,
       currency: sf(doc, 'currency') || LEGACY_BASE,
       rate,
-      amountBase: nf(doc, 'amountBase') ?? amount * rate,
       baseCurrency: sf(doc, 'baseCurrency') || LEGACY_BASE,
       payer: sf(doc, 'payer'),
       split: lf(doc, 'split'),
@@ -486,16 +652,22 @@ async function readExpenses(docs, base, warnings) {
   );
 
   return list.map(e => {
-    if (e.baseCurrency === base) return e;
-    if (e.currency === base) {
-      return { ...e, amountBase: e.amount, note: `Was recorded in ${e.baseCurrency}` };
+    let rateUsed;
+    let note = '';
+    if (e.baseCurrency === base) {
+      rateUsed = e.rate;
+    } else if (e.currency === base) {
+      rateUsed = 1;
+    } else if (rates[e.baseCurrency]) {
+      rateUsed = tidy(e.rate * rates[e.baseCurrency]);
+    } else {
+      rateUsed = e.rate;
+      note = `No exchange rate found to convert from ${e.baseCurrency}, so this is not converted`;
+      warnings.push(
+        `One or more expenses were recorded in ${e.baseCurrency} and could not be converted to ${base} (no exchange rate was available), so they are shown unconverted.`
+      );
     }
-    const r = rates[e.baseCurrency];
-    if (r) {
-      return { ...e, amountBase: e.amountBase * r, note: `Converted from ${e.baseCurrency} at ${Number(r.toPrecision(5))}` };
-    }
-    warnings.push(`One or more expenses were recorded in ${e.baseCurrency} and could not be converted to ${base} (no exchange rate was available), so they are shown unconverted.`);
-    return { ...e, note: `Not converted (recorded in ${e.baseCurrency})` };
+    return { ...e, rateUsed, amountBase: e.amount * rateUsed, note };
   });
 }
 
@@ -506,8 +678,8 @@ const safeFileName = name =>
     .replace(/\s+/g, '-')
     .slice(0, 60) || 'Trip';
 
-// Reads everything and builds the file. Returns { bytes, filename, counts }.
-export async function buildTripFile({ authToken, trip, exportedBy }) {
+// Reads everything and builds the file. Returns { bytes, filename, counts, currencies }.
+export async function buildTripFile({ authToken, trip, exportedBy, extraCurrency = DEFAULT_EXTRA_CURRENCY }) {
   const warnings = [];
   const base = trip.currency;
 
@@ -532,13 +704,34 @@ export async function buildTripFile({ authToken, trip, exportedBy }) {
   }
 
   const expenses = await readExpenses(expenseDocs, base, warnings);
-  const exportedAt = new Date();
 
+  // The second currency: one exchange rate from the trip currency. An expense that was paid in
+  // that currency keeps its own exact amount.
+  let extra = null;
+  const code = String(extraCurrency || '').toUpperCase();
+  if (code && code !== base) {
+    const { rate, cached } = await getRate(base, code);
+    if (rate) {
+      extra = { code, rate };
+      expenses.forEach(e => {
+        e.rateExtra = e.currency === code ? (e.rateUsed > 0 ? 1 / e.rateUsed : 0) : rate;
+        e.amountExtra = e.amountBase * e.rateExtra;
+      });
+      if (cached) {
+        warnings.push(`The ${code} amounts use the last saved exchange rate, because no live rate was available.`);
+      }
+    } else {
+      warnings.push(`The ${code} amounts were not added because no exchange rate for ${base} to ${code} was available. Export again when you are online.`);
+    }
+  }
+
+  const exportedAt = new Date();
   const sheets = buildTripSheets({
     trip,
     exportedBy,
     exportedAt,
     data: { transport, stays, plans, spots, expenses, todos, profiles },
+    extra,
     warnings,
   });
   const bytes = buildXlsx(sheets);
@@ -547,6 +740,7 @@ export async function buildTripFile({ authToken, trip, exportedBy }) {
   return {
     bytes,
     filename: `${safeFileName(trip.name)}-trip-record-${day}.xlsx`,
+    currencies: extra ? [base, extra.code] : [base],
     counts: {
       itinerary: sheets[1].rows.length - 1,
       bookings: sheets[2].rows.length - 1,
@@ -558,12 +752,12 @@ export async function buildTripFile({ authToken, trip, exportedBy }) {
 }
 
 // Reads everything, builds the Excel file and saves it to this device (browser download)
-export async function exportTripToExcel({ authToken, trip, exportedBy }) {
+export async function exportTripToExcel({ authToken, trip, exportedBy, extraCurrency = DEFAULT_EXTRA_CURRENCY }) {
   if (Platform.OS !== 'web' || typeof document === 'undefined') {
     throw new Error('Export to Excel works in the web version for now. Open the app in your browser to export.');
   }
 
-  const file = await buildTripFile({ authToken, trip, exportedBy });
+  const file = await buildTripFile({ authToken, trip, exportedBy, extraCurrency });
 
   const blob = new Blob([file.bytes], { type: XLSX_TYPE });
   const url = URL.createObjectURL(blob);
@@ -575,5 +769,5 @@ export async function exportTripToExcel({ authToken, trip, exportedBy }) {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 
-  return { filename: file.filename, counts: file.counts };
+  return { filename: file.filename, counts: file.counts, currencies: file.currencies };
 }

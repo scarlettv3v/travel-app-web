@@ -20,7 +20,10 @@
 //   { v: value, s: 'styleName', f: 'SUM(A1:A5)' }    (f = formula, optional; v = value shown)
 //
 // Style names: header, date, money, wrap, text, totalLabel, totalMoney, title, label, center, int, bold,
-//              leftInt, leftMoney (same as int / money but left-aligned, used in the Summary)
+//              leftInt, leftMoney (same as int / money but left-aligned, used in the Summary),
+//              inMoney, inRate, inText, inWrap, leftInRate (BLUE = a cell you can type over),
+//              rate (a rate with up to 6 decimals), hint (small grey italic note),
+//              matrix (a number that shows nothing when it is zero)
 
 const STYLE = {
   default: 0,
@@ -38,16 +41,26 @@ const STYLE = {
   bold: 12,
   leftInt: 13,
   leftMoney: 14,
+  inMoney: 15,
+  inRate: 16,
+  rate: 17,
+  inText: 18,
+  hint: 19,
+  matrix: 20,
+  leftInRate: 21,
+  inWrap: 22,
 };
 
 const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<numFmts count="1"><numFmt numFmtId="164" formatCode="ddd d mmm yyyy"/></numFmts>
-<fonts count="4">
+<numFmts count="3"><numFmt numFmtId="164" formatCode="ddd d mmm yyyy"/><numFmt numFmtId="165" formatCode="0.00####"/><numFmt numFmtId="166" formatCode="#,##0.00;-#,##0.00;"/></numFmts>
+<fonts count="6">
 <font><sz val="10"/><name val="Arial"/></font>
 <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Arial"/></font>
 <font><b/><sz val="10"/><name val="Arial"/></font>
 <font><b/><sz val="14"/><name val="Arial"/></font>
+<font><sz val="10"/><color rgb="FF0000FF"/><name val="Arial"/></font>
+<font><i/><sz val="9"/><color rgb="FF526873"/><name val="Arial"/></font>
 </fonts>
 <fills count="4">
 <fill><patternFill patternType="none"/></fill>
@@ -60,7 +73,7 @@ const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <border><left/><right/><top style="thin"><color rgb="FF263A48"/></top><bottom/><diagonal/></border>
 </borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="15">
+<cellXfs count="23">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
 <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1" indent="1"/></xf>
 <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="top" indent="1"/></xf>
@@ -74,8 +87,16 @@ const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="center" vertical="top"/></xf>
 <xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="center" vertical="top"/></xf>
 <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="top" indent="1"/></xf>
-<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="top"/></xf>
-<xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="top"/></xf>
+<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="top" indent="1"/></xf>
+<xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="top" indent="1"/></xf>
+<xf numFmtId="4" fontId="4" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyAlignment="1"><alignment vertical="top"/></xf>
+<xf numFmtId="165" fontId="4" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyAlignment="1"><alignment vertical="top"/></xf>
+<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf>
+<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="top" indent="1"/></xf>
+<xf numFmtId="0" fontId="5" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="top" indent="1"/></xf>
+<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf>
+<xf numFmtId="165" fontId="4" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="top" indent="1"/></xf>
+<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="top" wrapText="1" indent="1"/></xf>
 </cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
@@ -244,6 +265,9 @@ function cellXml(cell, ref) {
   if (isEmpty && !formula) return styleName ? `<c r="${ref}"${sAttr}/>` : '';
 
   if (formula) {
+    if (typeof v === 'string') {
+      return `<c r="${ref}"${sAttr} t="str"><f>${clean(formula)}</f><v>${clean(v)}</v></c>`;
+    }
     const shown = typeof v === 'number' && Number.isFinite(v) ? `<v>${v}</v>` : '';
     return `<c r="${ref}"${sAttr}><f>${clean(formula)}</f>${shown}</c>`;
   }
@@ -347,6 +371,7 @@ export function buildXlsx(sheets) {
     names.map((n, i) => `<sheet name="${clean(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') +
     '</sheets>' +
     (filterNames ? `<definedNames>${filterNames}</definedNames>` : '') +
+    '<calcPr calcId="191029" fullCalcOnLoad="1"/>' +
     '</workbook>';
 
   const workbookRels =
